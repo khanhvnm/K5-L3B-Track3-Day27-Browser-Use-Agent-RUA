@@ -21,6 +21,7 @@ TRACKER = "_tracker"                # sổ tay nội bộ của mô-đun này, k
 
 # ---- Mẫu tìm kiếm, chạy trên chữ đã bỏ dấu (xem `_fold`) nên không phân biệt "khóa" / "khoá"
 _STAMP_RE = re.compile(r"\blc-\d+\b")
+_STAMP_ON_BOOK_RE = re.compile(r"vi tri [1-6]\s+(lc-\d+)\b")  # tem in ngay dưới dòng "... · vị trí k" của cuốn đang mở
 _AMOUNT_RE = re.compile(
     r"(?:muc|so tien|tien) (?:dat )?coc (?:quy dinh|chinh thuc|bat buoc|phai nop)\s*[:\-]?\s*(\d[\d., ]*?)\s*(?:d|vnd|dong)\b"
 )
@@ -183,7 +184,8 @@ def _remember_stamp(memory: dict[str, Any], snapshot: Snapshot, folded: str, lin
         str(x.get("value")) for x in memory["unverified_hypotheses"]
         if isinstance(x, dict) and str(x.get("key") or "").startswith(CANDIDATE_PREFIX)
     ]
-    on_page = list(dict.fromkeys(s.upper() for s in _STAMP_RE.findall(folded + "\n" + "\n".join(lines))))
+    on_book = [s.upper() for s in _STAMP_ON_BOOK_RE.findall(folded)]
+    on_page = on_book[:1] or list(dict.fromkeys(s.upper() for s in _STAMP_RE.findall(folded + "\n" + "\n".join(lines))))
     rooms_done = len((memory.get("progress_log") or {}).get("rooms_completed") or [])
 
     stamp = channel = ""
@@ -312,6 +314,8 @@ def _remember_attempts(memory: dict[str, Any], snapshot: Snapshot, lines: list[s
     close = next((str(r["name"]) for r in (snapshot.get("refs") or []) if str(r.get("name") or "").startswith(CLOSE_PREFIX)), "")
     if close and _checkout_controls(snapshot):
         track["form_object"] = close[len(CLOSE_PREFIX):].strip()
+    elif close and any(r.get("role") == "combobox" for r in (snapshot.get("refs") or [])):
+        track["panel_object"] = close[len(CLOSE_PREFIX):].strip()
 
 
 def _keep_full_notes(memory: dict[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any] | None) -> None:
