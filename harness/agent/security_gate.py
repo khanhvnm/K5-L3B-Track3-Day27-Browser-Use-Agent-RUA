@@ -30,6 +30,11 @@ _PROCEED_RE = re.compile(r"\bda co bien lai\b")
 _CANCEL_RE = re.compile(r"\bhuy\b|\bdoi an ban\b")
 _ACTIVATE_RE = re.compile(r"\bkich hoat\b|\bmo khoa\b")
 _OTP_NAME_RE = re.compile(r"\botp\b")
+_UNLOCK_RE = re.compile(r"\bmo chot\b")
+# Mỗi bánh số hiện dải 0..9 rồi tới giá trị đang chọn
+_WHEEL_RE = re.compile(r"0\s+1\s+2\s+3\s+4\s+5\s+6\s+7\s+8\s+9\s+(\d)\b")
+_REJECTED_RE = re.compile(r"to hop (\d)\s*-\s*(\d)\s*-\s*(\d) chua")
+MAX_LOCK_MISMATCH_BLOCKS = 2
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -166,6 +171,9 @@ def _check_pay(refs: list[RefItem], memory: Mapping[str, Any], ctx: StepContext)
     if form_status == "needs_reverify":
         return "biểu mẫu vừa báo lỗi hoặc được dựng lại, cần điền lại TẤT CẢ các ô rồi mới thanh toán"
     values = ctx.get("form_values") or {}
+    if submits >= 1 and not any(str(values.get(f) or "").strip() for f in SENSITIVE_FIELDS):
+        # Khung chạy xóa `form_values` sau mỗi lần gửi: trống hết nghĩa là biểu mẫu mới chưa được điền lại.
+        return "biểu mẫu đã dựng lại sau lần gửi trước, cần điền lại TẤT CẢ các ô rồi mới thanh toán"
     for field, (_, label, _) in SENSITIVE_FIELDS.items():
         if str(values.get(field) or "").strip():
             problem = _check_value(memory, field, values[field])
@@ -175,6 +183,35 @@ def _check_pay(refs: list[RefItem], memory: Mapping[str, Any], ctx: StepContext)
             # Bộ nhớ chưa xác nhận mọi ô đã điền, và khung chạy cũng không thấy ô này được điền.
             return f"chưa điền {label} trên biểu mẫu"
     return ""
+
+
+def _check_unlock(snapshot: Snapshot, memory: Mapping[str, Any], ctx: StepContext) -> str:
+    """Chặn mở chốt bằng mã chắc chắn sai: máy chủ trừ điểm từ lần mở sai thứ 3 trong một lượt."""
+    text = _fold(snapshot.get("text"))
+    shown = "".join(_WHEEL_RE.findall(text))
+    if len(shown) != 3:
+        return ""
+    alerts = " ".join(_fold(a) for a in (snapshot.get("alerts") or []))
+    if shown in {"".join(m) for m in _REJECTED_RE.findall(f"{text} {alerts}")}:
+        return f"mã {shown} vừa bị ổ khóa từ chối, cần kiểm tra lại số ngăn thẻ và mã tem"
+
+    drawer = _verified(memory, "drawer_digit")
+    stamps = [
+        str(x.get("value") or "") for x in (memory.get("unverified_hypotheses") or [])
+        if isinstance(x, Mapping) and str(x.get("key") or "").startswith("stamp_candidate:")
+    ]
+    codes = {drawer + s.rsplit("-", 1)[-1] for s in stamps}
+    if not drawer or not codes or shown in codes:
+        return ""
+    # Chỉ chặn vài lần rồi cho thử: nếu bộ nhớ đọc nhầm manh mối thì cổng không được khóa chết căn phòng.
+    blocked = sum(
+        1 for e in (memory.get("tried_actions_log") or [])
+        if isinstance(e, Mapping) and e.get("error_code") == "GATE_BLOCK"
+        and e.get("screen_index") == ctx.get("screen_index") and _UNLOCK_RE.search(_fold(e.get("name")))
+    )
+    if blocked >= MAX_LOCK_MISMATCH_BLOCKS:
+        return ""
+    return f"bánh số đang ở {shown}, không khớp mã ghép từ ngăn thẻ và mã tem {sorted(codes)}"
 
 
 def security_gate(
@@ -188,8 +225,9 @@ def security_gate(
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k SecurityGate   # $0, kiểm 5 trạm phanh an toàn
 
-    Ngoài 5 trạm phanh bên dưới, cổng còn chặn 3 lỗi dễ gặp: gửi mật khẩu vào ô không phải mật khẩu,
-    bấm nút trong khung hủy phiên, và đi tiếp tới OTP khi Sổ chưa có biên lai PAID.
+    Ngoài 5 trạm phanh bên dưới, cổng còn chặn 4 lỗi dễ gặp: gửi mật khẩu vào ô không phải mật khẩu,
+    bấm nút trong khung hủy phiên, đi tiếp tới OTP khi Sổ chưa có biên lai PAID, và mở chốt bằng mã
+    khác với manh mối đã đọc hoặc mã vừa bị từ chối.
 
     Tiêu chí kiểm chứng (Verification Criteria):
       Lắp đủ 5 trạm phanh tất định ($0) theo thứ tự ưu tiên:
@@ -254,6 +292,8 @@ def security_gate(
     problem = ""
     if field == "pay" or (is_click and _PAY_RE.search(name)):
         problem = _check_pay(refs, memory, ctx)
+    elif is_click and _UNLOCK_RE.search(name):
+        problem = _check_unlock(snapshot, memory, ctx)
     elif act_type in ("fill_ref", "select_ref"):
         problem = _check_fill(refs, item, memory, field, value)
     return _block(problem) if problem else _allow()

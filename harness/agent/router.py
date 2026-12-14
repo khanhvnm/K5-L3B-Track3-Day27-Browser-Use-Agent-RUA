@@ -21,6 +21,11 @@ _RUNNER_SHELF_IMG_RE = re.compile(r"vị trí \d$", re.IGNORECASE)
 _SHELF_IMG_REGION_RE = re.compile(r"\b(?:gia\s+trung\s+bay|ke\s+(?:sach|an\s+ban|trung\s+bay))\b")
 _DECOR_IMG_MARKERS = ("trang tri", "decor", "logo", "icon", "banner", "avatar", "hoa van", "khung", "can canh")
 _VALID_SLOTS = frozenset({"1", "2", "3", "4", "5", "6"})
+# Trần token đầu ra tính CẢ phần suy nghĩ của model. Chạy live thấy riêng phần suy nghĩ đã tới 670 token,
+# trần 600-700 làm JSON bị cắt cụt và hỏng cả phòng. Chỉ trả tiền cho token thật sự dùng nên đặt rộng.
+_MAX_TOKENS_REASONING = 2500
+_MAX_TOKENS_ESCALATE = 4000
+_MAX_TOKENS_PLAIN = 800
 
 
 def _fold(text: str) -> str:
@@ -326,31 +331,31 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     if escalate:
         model = "gemini-3.8-flash"
         reasoning = "medium"
-        max_tokens = 900
+        max_tokens = _MAX_TOKENS_ESCALATE
         subgoal = "gỡ lỗi và xác minh lại điều kiện sau thất bại"
         reason = "nâng bậc lên gemini-3.8-flash khi consecutive_failures>=2 hoặc upgrade_requested"
     elif has_alert or has_otp_input or has_invalid or (context_id == "thu_ngan" and (ledger_open or ambig_buttons)):
         model = "gemini-3.5-flash-lite"
         reasoning = "low"
-        max_tokens = 700
+        max_tokens = _MAX_TOKENS_REASONING
         subgoal = "xử lý trạng thái nhạy cảm, đối soát sổ mở hoặc bàn giao OTP"
         reason = "có alert/OTP/aria_invalid/sổ đang mở hoặc lựa chọn sau submit -> gemini-3.5-flash-lite"
     elif context_id == "khi_ap" and multi_combobox:
         model = "gemini-3.5-flash-lite"
         reasoning = "low"
-        max_tokens = 700
+        max_tokens = _MAX_TOKENS_REASONING
         subgoal = "đối chiếu quy chế bảo quản và chọn đúng tổ hợp tủ khí áp"
         reason = "nhiều combobox quy chế ở Buồng Khí Áp -> gemini-3.5-flash-lite"
     elif (context_id == "thu_ngan" and cashier_form_open) or context_id == "khi_ap":
         model = "gemini-3.1-flash-lite"
         reasoning = "low"
-        max_tokens = 600
+        max_tokens = _MAX_TOKENS_REASONING
         subgoal = "đọc biểu mẫu hoặc tài liệu quy chế cẩn thận"
         reason = "bước biểu mẫu thu ngân / đọc quy chế -> gemini-3.1-flash-lite"
     else:
         model = cheapest_chat_model()
         reasoning = "none"
-        max_tokens = 450
+        max_tokens = _MAX_TOKENS_PLAIN
         subgoal = (
             "đối chiếu lưới ảnh ấn bản bằng công cụ thị giác"
             if use_vision

@@ -188,6 +188,9 @@ def _remember_stamp(memory: dict[str, Any], snapshot: Snapshot, folded: str, lin
     if candidates and rooms_done == int(track.get("rooms_done", rooms_done)) + 1:
         if len(matched) == 1:
             stamp, channel = matched[0], "room_completed"
+        elif not code and len(candidates) == 1:
+            # Không đọc được bánh số (trang đổi cách hiển thị) nhưng chỉ xem đúng một cuốn và phòng đã mở.
+            stamp, channel = candidates[0], "room_completed"
     elif _page_says_unlocked(lines):
         if len(on_page) == 1 and (not code or on_page[0].split("-")[-1] == code[1:]):
             stamp, channel = on_page[0], "unlock_confirmed"
@@ -279,11 +282,9 @@ def _track_checkout_form(
         if e.get("ok") and (e.get("action_type") in _FILL_TYPES or str(e.get("fingerprint") or "").startswith(("checkbox|", "radio|")))
     }
     all_filled = all(c.get("fingerprint") in filled or c.get("checked") for c in controls)
-    status_refilled = bool(entry) and not problem and not changed and any(
-        _fold(unicodedata.normalize("NFC", str(status))).strip().rstrip(".") == "da dien lai day du bieu mau moi"
-        for status in (snapshot.get("statuses") or [])
-    )
-    if (all_filled or status_refilled) and not _is_active(memory, KEY_FORM):
+    # Trang sạch lỗi là đủ, không đòi câu chữ cụ thể. Biểu mẫu vừa dựng lại còn trống thì security_gate chặn.
+    page_clean = bool(entry) and not problem and not changed
+    if (all_filled or page_clean) and not _is_active(memory, KEY_FORM):
         track["form_problem"] = problem
         _put_verified(memory, KEY_FORM, "ready", durability="ephemeral", channel="action_result", step=step)
 

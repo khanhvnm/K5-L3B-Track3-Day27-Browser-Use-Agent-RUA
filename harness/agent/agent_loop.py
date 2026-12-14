@@ -4,10 +4,17 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-
 from typing import Any, Callable, Mapping
 
-from harness.runtime.types import Snapshot, StepContext
+from harness.runtime.types import RefItem, Snapshot, StepContext
+
+# Mẫu chạy trên chữ đã bỏ dấu (xem `_fold`)
+_WHEEL_RE = re.compile(r"0\s+1\s+2\s+3\s+4\s+5\s+6\s+7\s+8\s+9\s+(\d)\b")  # dải 0..9 rồi tới số đang chọn
+_REJECTED_RE = re.compile(r"to hop (\d)\s*-\s*(\d)\s*-\s*(\d) chua")
+_BOOK_RE = re.compile(r"(?:vat pham|an ban) vi tri \d")
+_SLOT_RE = re.compile(r'"vision_shelf_result":\s*"SLOT_(\d)')
+_INACTIVE = ("needs_reverify", "unverified", "stale", "invalidated")
+_RETRY_MAX_TOKENS = 1500
 
 
 def _public_shelf_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any] | None:
@@ -123,6 +130,133 @@ def _fold_local(value: Any, keep_lines: bool = False) -> str:
     return " ".join(plain.split())
 
 
+def _button(snapshot: Snapshot, prefix: str) -> RefItem | None:
+    """Nút đầu tiên có tên (đã bỏ dấu) bắt đầu bằng `prefix`."""
+    return next(
+        (r for r in (snapshot.get("refs") or []) if r.get("role") == "button" and _fold_local(r.get("name")).startswith(prefix)),
+        None,
+    )
+
+
+def _click(ref: RefItem, reason: str) -> dict[str, Any]:
+    return {"type": "click_ref", "ref": ref["ref"], "name": ref["name"], "role": "button",
+            "region": ref.get("region") or "", "reason": reason}
+
+
+def _clicks(ctx: StepContext, prefix: str) -> int:
+    """Số lần đã bấm thành công nút có tên bắt đầu bằng `prefix` trong phòng hiện tại."""
+    log = (ctx.get("memory") or {}).get("tried_actions_log") or []
+    return sum(
+        1 for e in log
+        if isinstance(e, Mapping) and e.get("ok") and e.get("screen_index") == ctx.get("screen_index")
+        and _fold_local(e.get("name")).startswith(prefix)
+    )
+
+
+def _lock_clues(ctx: StepContext) -> tuple[str, list[str]]:
+    """(chữ số ngăn thẻ, các mã tem đã đọc trên sách) lấy từ bộ nhớ; rỗng nếu chưa có."""
+    memory = ctx.get("memory") or {}
+    entry = (memory.get("verified_facts") or {}).get("drawer_digit")
+    drawer = ""
+    if isinstance(entry, Mapping) and str(entry.get("status") or "").lower() not in _INACTIVE:
+        drawer = str(entry.get("value") or "")
+    stamps = [
+        str(x.get("value") or "") for x in (memory.get("unverified_hypotheses") or [])
+        if isinstance(x, Mapping) and str(x.get("key") or "").startswith("stamp_candidate:")
+    ]
+    return drawer, stamps
+
+
+def _guide_lock(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict[str, Any] | None:
+    """Thao tác đúng cho ổ khóa 3 bánh số, hoặc None nếu không đủ căn cứ để sửa ý model."""
+    drawer, stamps = _lock_clues(ctx)
+    text = _fold_local(snapshot.get("text")) + " " + " ".join(_fold_local(a) for a in (snapshot.get("alerts") or []))
+    rejected = {"".join(m) for m in _REJECTED_RE.findall(text)}
+    codes = [c for c in (drawer + s.rsplit("-", 1)[-1] for s in stamps) if len(c) == 3 and c not in rejected]
+
+    if drawer and codes:
+        code = codes[-1]
+        unlock = _button(snapshot, "mo chot")
+        if unlock is None:
+            box = _button(snapshot, "hop khoa")
+            return _click(box, f"mở hộp khóa để đặt mã {code}") if box else None
+        shown = "".join(_WHEEL_RE.findall(text))
+        if shown == code:
+            return _click(unlock, f"bánh số trên trang đã đúng {code}, mở chốt khóa")
+        # Khung chạy đếm số theo số lần bấm "tăng". Lệch với số trên trang thì tự xoay từng nấc theo trang.
+        counted = "".join(str(_clicks(ctx, f"banh so {i}: tang") % 10) for i in (1, 2, 3))
+        if len(shown) == 3 and shown != counted:
+            wheel = next(i for i in (1, 2, 3) if shown[i - 1] != code[i - 1])
+            up = _button(snapshot, f"banh so {wheel}: tang")
+            if up:
+                return _click(up, f"bánh số trên trang đang ở {shown}, xoay bánh {wheel} tới {code[wheel - 1]}")
+        return {"type": "set_lock_wheels", "code": code, "reason": f"ngăn thẻ {drawer} ghép mã tem thành {code}"}
+
+    if not drawer:
+        pull = _button(snapshot, "keo ngan the")
+        if pull:
+            return _click(pull, "chưa có số ngăn thẻ, kéo ngăn thẻ ra để đọc")
+        card = _button(snapshot, "ngan the dong")
+        # Mở ngăn thẻ rồi mà chưa kéo ra thì vẫn chưa thấy số. Giới hạn số lần để không lặp mãi nếu trang đổi khác.
+        if card and not _clicks(ctx, "keo ngan the") and _clicks(ctx, "ngan the dong") < 3:
+            return _click(card, "chưa có số ngăn thẻ, chưa được đặt mã khóa")
+    if not stamps:
+        lamp = _button(snapshot, "den ban")
+        if lamp and not _clicks(ctx, "den ban"):
+            return _click(lamp, "chưa có mã tem, bật đèn để xem kệ sách")
+        if use_vision:
+            return _guide_shelf(snapshot, ctx, use_vision)
+    return None
+
+
+def _guide_shelf(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict[str, Any] | None:
+    """Chọn sách theo kết quả thị giác; gọi thị giác nếu chưa có. None nếu để model tự quyết."""
+    found = _SLOT_RE.search(str(ctx.get("compressed_prompt") or ""))
+    if found:
+        book = _button(snapshot, f"chon vat pham vi tri {found.group(1)}")
+        if book and not _clicks(ctx, f"chon vat pham vi tri {found.group(1)}"):
+            return _click(book, f"rút ấn bản vị trí {found.group(1)} theo kết quả thị giác để đọc mã tem")
+        return None
+    return {"type": "visual_triage_shelf", "reason": "tìm ấn bản theo Tờ dặn"} if use_vision else None
+
+
+def _correct_action(
+    parsed: dict[str, Any], snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext
+) -> dict[str, Any]:
+    """Sửa tất định ($0) các lỗi model hay mắc ở phòng có kệ sách và ổ khóa 3 bánh số.
+
+    1. Chưa đọc Tờ dặn thì chưa được tìm sách (chạy live từng lấy nhầm sách vì model tự bịa yêu cầu).
+    2. Chưa đủ số ngăn thẻ và mã tem thì chưa đặt mã khóa (mở sai từ lần thứ 3 bị trừ điểm).
+    3. Không bấm "giảm": khung chạy chỉ đếm nút "tăng" nên sẽ hiểu sai số đang hiện.
+    """
+    kind = str(parsed.get("type") or "")
+    item = next((r for r in (snapshot.get("refs") or []) if r.get("ref") == parsed.get("ref")), None)
+    name = _fold_local((item or {}).get("name") or parsed.get("name"))
+    is_lock = kind == "set_lock_wheels" or (kind == "click_ref" and name.startswith(("banh so", "mo chot")))
+    is_vision = kind == "visual_triage_shelf"
+    is_shelf = is_vision or (kind == "click_ref" and bool(_BOOK_RE.search(name)))
+    if not (is_lock or is_shelf):
+        return parsed
+
+    use_vision = bool(route.get("use_visual_decision"))
+    _, stamps = _lock_clues(ctx)
+    note = _button(snapshot, "to dan")
+    if note and not stamps and not _clicks(ctx, "to dan"):
+        return _click(note, "đọc Tờ dặn để biết cần lấy ấn bản nào trước khi tìm sách")
+    if is_lock or stamps:
+        # Đã có mã tem thì việc tiếp theo là ổ khóa, không xem thêm sách (trừ khi mọi mã ghép được đều bị từ chối).
+        better = _guide_lock(snapshot, ctx, use_vision)
+    else:
+        better = _guide_shelf(snapshot, ctx, use_vision)
+    if better:
+        return better
+    if is_vision and not use_vision:
+        # Gọi thị giác khi router chưa bật sẽ bị khung chạy coi là chọn mò và đánh trượt phòng.
+        close = _button(snapshot, "cat lai:")
+        return _click(close, "đóng cận cảnh để nhìn thấy kệ sách") if close else {"type": "wait", "reason": "chờ kệ sách hiện rõ"}
+    return parsed
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -152,24 +286,37 @@ def run_agent_step(
       kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
       Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
     """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
     direct = _public_shelf_step(snapshot, route, ctx)
-    if direct is not None:
+    # Lớp 1 ($0): đủ bằng chứng thì tự thao tác. Lớp này muốn "chờ" nghĩa là chưa biết làm gì, khi đó để model xem xét.
+    if direct is not None and direct.get("type") != "wait":
         return direct
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
+    settings = [
+        (str(route.get("reasoning_effort") or "default"), route.get("max_output_tokens")),
+        # Lần dự phòng: tắt suy nghĩ để model dành toàn bộ phần trả lời cho JSON.
+        ("none", _RETRY_MAX_TOKENS),
+    ]
+    for effort, max_tokens in settings:
+        try:
+            resp = llm_tools["call_chat"](
+                system_prompt=sys_p,
+                user_text=user_text,
+                model=str(route.get("model") or ""),
+                reasoning_effort=effort,
+                max_output_tokens=max_tokens,
+                temperature=route.get("temperature"),
+                send_image=send_img,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Chỉ cứu lỗi nội dung (JSON hỏng). Lỗi mạng và hết ngân sách phải để khung chạy xử lý.
+            if type(exc).__name__ != "LLMContentError":
+                raise
+            continue
+        break
+    else:
+        return {"type": "wait", "reason": "model trả lời hỏng 2 lần, quan sát lại rồi thử tiếp"}
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
     def observe_again(reason: str) -> dict[str, Any]:
         return {"type": "wait", "reason": reason}
@@ -179,6 +326,10 @@ def run_agent_step(
     PLAN_ACTION_TYPES = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf", "set_lock_wheels", "request_handoff", "handoff", "wait", "done"})
     if not isinstance(kind, str) or kind not in PLAN_ACTION_TYPES:
         return observe_again("Loai hanh dong khong hop le; can chon lai theo anh chup hien tai.")
+    # Lớp 2 ($0): sửa các lỗi model hay mắc ở phòng có kệ sách và ổ khóa.
+    corrected = _correct_action(dict(parsed), snapshot, route, ctx)
+    if corrected != dict(parsed):
+        return corrected
     if kind == "visual_triage_shelf":
         prompt = str(ctx.get("compressed_prompt") or "")
         prefix = prompt.split("\n<room_context>\n", 1)[0]
@@ -192,10 +343,7 @@ def run_agent_step(
     if kind == "visual_triage_shelf" and not route.get("use_visual_decision"):
         # Recovery follows the current visible room UI, never chooses a book.
         if route.get("context_id") == "muc_luc":
-            import unicodedata
-            def fold(value: Any) -> str:
-                decomposed = unicodedata.normalize("NFD", str(value or "").casefold()).replace("\u0111", "d")
-                return " ".join("".join(c for c in decomposed if unicodedata.category(c) != "Mn").split())
+            fold = _fold_local
             visible = [r for r in snapshot.get("refs", []) if isinstance(r, Mapping)
                        and r.get("role") == "button" and isinstance(r.get("ref"), str)
                        and r.get("ref") and not r.get("disabled")
@@ -215,8 +363,6 @@ def run_agent_step(
                 return {"type": "click_ref", "ref": lamp[0]["ref"], "reason": "Bat den ke tu dieu khien dang hien, sau do quan sat lai."}
         return observe_again("Chua du anh tin cay; can doc manh moi hoac quan sat lai, khong chon doan.")
     action = dict(parsed)
-    if kind == "set_lock_wheels" and route.get("context_id") == "muc_luc":
-        return observe_again("Can xac minh them manh moi va ba banh truoc khi dat ma.")
     if kind not in ("click_ref", "fill_ref", "select_ref", "check_ref"):
         return action
     refs = snapshot.get("refs")
@@ -236,9 +382,5 @@ def run_agent_step(
         matches = []
     if len(matches) != 1 or not isinstance(matches[0].get("ref"), str) or not matches[0]["ref"]:
         return observe_again("Khong xac dinh duy nhat dieu khien trong anh chup moi.")
-    if route.get("context_id") == "muc_luc" and re.fullmatch(
-        r"(?:banh so [123]: (?:tang|giam)|mo chot khoa dong)", _fold_local(matches[0].get("name"))
-    ):
-        return observe_again("Khong xoay tay hay thu chot khi chua xac minh du.")
     action["ref"] = matches[0]["ref"]
     return action
