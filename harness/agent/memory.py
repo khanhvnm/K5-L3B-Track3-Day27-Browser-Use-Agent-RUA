@@ -25,6 +25,8 @@ _AMOUNT_RE = re.compile(
     r"(?:muc|so tien|tien) (?:dat )?coc (?:quy dinh|chinh thuc|bat buoc|phai nop)\s*[:\-]?\s*(\d[\d., ]*?)\s*(?:d|vnd|dong)\b"
 )
 _RECEIVER_RE = re.compile(r"tai khoan nhan\b[^\d\n:]{0,80}[:\n]\s*([a-z0-9]+(?:[-_.][a-z0-9]+)+)")
+_ACCOUNT_RE = re.compile(r"(?<![\w-])[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+")
+_REJECTED_RE = re.compile(r"to hop (\d)\s*-\s*(\d)\s*-\s*(\d) chua")
 _NOT_ACCOUNT_RE = re.compile(r"^(?:lc|ph|vi|tv)-")  # mã tem, mã phiếu, mã ví, mã thành viên
 _COPY_BUTTON_RE = re.compile(r"(?<=\w)copy\b")  # trang thật hiện "TK-...-01Copy": chữ nút Copy dính vào giá trị
 _DRAWER_RE = re.compile(r"ngan ke so\s*[:\-]?\s*(\d)\b")
@@ -148,6 +150,11 @@ def _remember_wallet(memory: dict[str, Any], text: str, folded: str, step: int) 
         if not _NOT_ACCOUNT_RE.match(m.group(1)):
             found[KEY_RECEIVER] = (text[m.start(1):m.end(1)], m)
             break
+    else:
+        # Đề khác có thể đổi nhãn tài khoản: trong Khay ví, tài khoản nhận là mã đứng ngay trước dòng mức cọc.
+        codes = [m for m in _ACCOUNT_RE.finditer(folded, 0, amount.start()) if not _NOT_ACCOUNT_RE.match(m.group(0))]
+        if codes:
+            found[KEY_RECEIVER] = (text[codes[-1].start():codes[-1].end()], codes[-1])
     for key, (value, m) in found.items():
         if _is_active(memory, key) and memory["verified_facts"][key].get("value") == value:
             continue
@@ -295,6 +302,18 @@ def _track_checkout_form(
         _put_verified(memory, KEY_FORM, "ready", durability="ephemeral", channel="action_result", step=step)
 
 
+def _remember_attempts(memory: dict[str, Any], snapshot: Snapshot, lines: list[str]) -> None:
+    """Nhớ mã khóa đã bị từ chối (câu báo lỗi sẽ biến mất) và món đồ chứa biểu mẫu đặt cọc."""
+    track = memory[TRACKER]
+    rejected = track.setdefault("rejected", [])
+    for m in _REJECTED_RE.findall("\n".join(lines)):
+        if "".join(m) not in rejected:
+            rejected.append("".join(m))
+    close = next((str(r["name"]) for r in (snapshot.get("refs") or []) if str(r.get("name") or "").startswith(CLOSE_PREFIX)), "")
+    if close and _checkout_controls(snapshot):
+        track["form_object"] = close[len(CLOSE_PREFIX):].strip()
+
+
 def _keep_full_notes(memory: dict[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any] | None) -> None:
     """Giữ NGUYÊN VĂN chữ của từng cận cảnh đã mở trong phòng hiện tại.
 
@@ -349,5 +368,6 @@ def update_memory(
     _remember_drawer(memory, text, folded, step)
     _remember_stamp(memory, snapshot, folded, lines, step)
     _track_checkout_form(memory, snapshot, _read_page_events(memory, ctx), step)
+    _remember_attempts(memory, snapshot, lines)
     _keep_full_notes(memory, snapshot, ctx)
     return memory

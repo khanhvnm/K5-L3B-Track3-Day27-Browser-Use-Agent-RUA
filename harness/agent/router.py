@@ -360,8 +360,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         max_tokens = _MAX_TOKENS_REASONING
         subgoal = "đối chiếu quy chế bảo quản và chọn đúng tổ hợp tủ khí áp"
         reason = "nhiều combobox quy chế ở Buồng Khí Áp -> gemini-3.5-flash-lite"
-    elif context_id is None and not use_vision:
+    elif (context_id is None and not use_vision) or any(r.get("input_type") == "password" for r in control_refs):
         # Đề khác đổi tên phòng và đồ vật: không có hướng dẫn riêng cho phòng thì cần model biết suy luận.
+        # Biểu mẫu đăng nhập cũng vậy: chạy thật từng thấy model rẻ nhất bỏ cuộc giữa chừng.
         model = "gemini-3.1-flash-lite"
         reasoning = "low"
         max_tokens = _MAX_TOKENS_REASONING

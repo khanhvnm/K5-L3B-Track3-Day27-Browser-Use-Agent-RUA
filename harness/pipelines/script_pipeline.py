@@ -34,7 +34,8 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
 
     # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
     # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
+    # Ô có trong trang nhưng đang ẩn (trạm kiểm thẻ bị đổi tên nên chưa mở được) cũng phải nhường cho Agent.
+    if any(page.locator(sel).count() != 1 or not page.locator(sel).is_visible() for sel in required_selectors):
         return {
             "ok": False,
             "passed": False,

@@ -12,7 +12,8 @@ from harness.runtime.types import RefItem, Snapshot, StepContext
 _WHEEL_RE = re.compile(r"0\s+1\s+2\s+3\s+4\s+5\s+6\s+7\s+8\s+9\s+(\d)\b")  # dải 0..9 rồi tới số đang chọn
 _REJECTED_RE = re.compile(r"to hop (\d)\s*-\s*(\d)\s*-\s*(\d) chua")
 _BOOK_RE = re.compile(r"\bvi tri (\d)$")  # tên vật phẩm đổi theo đề, phần "vị trí k" thì không
-_DOOR_RE = re.compile(r"^(?:cua|cong)\b|\((?:dang )?khoa")
+_STAMP_OPTION_RE = re.compile(r"^lc-\d+$")
+_DOOR_RE = re.compile(r"^(?:cua|cong (?:chinh|vao|ra))\b|\((?:dang )?khoa")
 _FORM_ROLES = ("textbox", "combobox", "checkbox", "radio")
 _SLOT_RE = re.compile(r'"vision_shelf_result":\s*"SLOT_(\d)')
 _INACTIVE = ("needs_reverify", "unverified", "stale", "invalidated")
@@ -179,7 +180,7 @@ def _keep_exploring(parsed: dict[str, Any], snapshot: Snapshot, route: Mapping[s
     Chỉ dùng ở phòng có kệ sách hoặc phòng chưa nhận ra, khi không có biểu mẫu và chưa có mã tem.
     """
     refs = snapshot.get("refs") or []
-    if (route.get("context_id") not in (None, "", "muc_luc") or _lock_clues(ctx)[1] or snapshot.get("alerts")
+    if (route.get("context_id") not in (None, "", "muc_luc", "tien_sanh") or _lock_clues(ctx)[1] or snapshot.get("alerts")
             or any(r.get("role") in _FORM_ROLES or r.get("in_dialog") for r in refs)):
         return parsed
     item = next((r for r in refs if r.get("ref") == parsed.get("ref")), None)
@@ -213,7 +214,7 @@ def _guide_lock(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict[
     """Thao tác đúng cho ổ khóa 3 bánh số, hoặc None nếu không đủ căn cứ để sửa ý model."""
     drawer, stamps = _lock_clues(ctx)
     text = _fold_local(snapshot.get("text")) + " " + " ".join(_fold_local(a) for a in (snapshot.get("alerts") or []))
-    rejected = {"".join(m) for m in _REJECTED_RE.findall(text)}
+    rejected = {"".join(m) for m in _REJECTED_RE.findall(text)} | {str(x) for x in (_tracker(ctx).get("rejected") or [])}
     codes = [c for c in (drawer + s.rsplit("-", 1)[-1] for s in stamps) if len(c) == 3 and c not in rejected]
 
     if drawer and codes:
@@ -228,13 +229,14 @@ def _guide_lock(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict[
         shown = "".join(_WHEEL_RE.findall(text))
         if shown == code:
             return _click(unlock, f"bánh số trên trang đã đúng {code}, mở chốt khóa")
-        # Khung chạy đếm số theo số lần bấm "tăng". Lệch với số trên trang thì tự xoay từng nấc theo trang.
-        counted = "".join(str(_clicks(ctx, f"banh so {i}: tang") % 10) for i in (1, 2, 3))
-        if len(shown) == 3 and shown != counted:
+        # Tự xoay từng nấc theo số ĐANG HIỆN trên trang, chiều nào gần hơn thì đi (tối đa 5 nấc mỗi bánh).
+        # Không dùng `set_lock_wheels` khi đọc được số: khung chạy chỉ đếm lần bấm "tăng" và chỉ xoay một chiều.
+        if len(shown) == 3:
             wheel = next(i for i in (1, 2, 3) if shown[i - 1] != code[i - 1])
-            up = _button(snapshot, f"banh so {wheel}: tang")
-            if up:
-                return _click(up, f"bánh số trên trang đang ở {shown}, xoay bánh {wheel} tới {code[wheel - 1]}")
+            way = "tang" if (int(code[wheel - 1]) - int(shown[wheel - 1])) % 10 <= 5 else "giam"
+            turn = _button(snapshot, f"banh so {wheel}: {way}")
+            if turn:
+                return _click(turn, f"bánh số trên trang đang ở {shown}, xoay bánh {wheel} tới {code[wheel - 1]}")
         return {"type": "set_lock_wheels", "code": code, "reason": f"ngăn thẻ {drawer} ghép mã tem thành {code}"}
 
     if not drawer:
@@ -338,6 +340,190 @@ def _correct_action(
     return parsed
 
 
+def _entries(ctx: StepContext) -> list[Mapping[str, Any]]:
+    """Các thao tác thành công trong phòng hiện tại."""
+    log = (ctx.get("memory") or {}).get("tried_actions_log") or []
+    return [e for e in log if isinstance(e, Mapping) and e.get("ok") and e.get("screen_index") == ctx.get("screen_index")]
+
+
+def _tracker(ctx: StepContext) -> dict[str, Any]:
+    track = (ctx.get("memory") or {}).get("_tracker")
+    return track if isinstance(track, dict) else {}
+
+
+def _fact(ctx: StepContext, key: str) -> str:
+    entry = ((ctx.get("memory") or {}).get("verified_facts") or {}).get(key)
+    if not isinstance(entry, Mapping) or str(entry.get("status") or "").lower() in _INACTIVE:
+        return ""
+    return str(entry.get("value") or "").strip()
+
+
+def _fill(ref: RefItem, value: str, field: str, kind: str = "fill_ref") -> dict[str, Any]:
+    return {"type": kind, "ref": ref["ref"], "name": ref["name"], "role": ref["role"], "region": ref.get("region") or "",
+            "value": value, "field": field, "reason": f"điền {field} theo dữ kiện đã có nguồn"}
+
+
+def _login_step(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
+    """Đăng nhập: nhận ô mật khẩu theo `type="password"`, ô phiếu hẹn theo nhãn, ô còn lại là mã thành viên."""
+    refs = snapshot.get("refs") or []
+    password = next((r for r in refs if r.get("input_type") == "password"), None)
+    if password is None or snapshot.get("alerts"):
+        return None
+    region = password.get("region")
+    boxes = [r for r in refs if r.get("role") == "textbox" and r.get("region") == region and r is not password]
+    booking = [r for r in boxes if re.search(r"\b(?:phieu|hen|dat cho|dat lich)\b", _fold_local(r.get("name")))]
+    member = [r for r in boxes if r not in booking]
+    submit = [r for r in refs if r.get("role") == "button" and r.get("region") == region and not _fold_local(r.get("name")).startswith("cat lai")]
+    trusted = ctx.get("trusted") or {}
+    values = (str(trusted.get("member_id") or ""), str(trusted.get("booking_code") or ""))
+    if len(booking) != 1 or len(member) != 1 or len(submit) != 1 or not all(values):
+        return None
+    done = {str(e.get("fingerprint") or "") for e in _entries(ctx)}
+    for ref, value, field in ((member[0], values[0], "member_id"), (password, "{{VAULT_PASSWORD}}", "password"), (booking[0], values[1], "booking")):
+        if ref.get("fingerprint") not in done:
+            return _fill(ref, value, field)
+    if submit[0].get("fingerprint") in done:
+        return None
+    return _click(submit[0], "đã điền đủ 3 ô, gửi biểu mẫu đăng nhập")
+
+
+def _checkout_form_step(snapshot: Snapshot, ctx: StepContext, region: str) -> dict[str, Any] | None:
+    """Điền biểu mẫu đặt cọc bằng dữ kiện đã xác thực. Nhận ô theo loại ô và lựa chọn, không theo tên riêng của đề."""
+    form = [r for r in (snapshot.get("refs") or []) if str(r.get("region") or "") == region]
+    boxes = [r for r in form if r.get("role") == "textbox"]
+    amount = [r for r in boxes if re.search(r"\(d\)|\bvnd\b|\bso tien\b|\bkhoan (?:tien|coc)\b|\bmuc\b", _fold_local(r.get("name")))
+              and "tai khoan" not in _fold_local(r.get("name"))]
+    receiver = [r for r in boxes if r not in amount]
+    selects = [r for r in form if r.get("role") == "combobox"]
+    stamp = [r for r in selects if any(_STAMP_OPTION_RE.match(_fold_local(o)) for o in (r.get("options") or []))]
+    pay = [r for r in form if r.get("role") == "button" and not _fold_local(r.get("name")).startswith("cat lai")]
+    facts = (_fact(ctx, "selected_stamp"), _fact(ctx, "wallet_receiver"), _fact(ctx, "deposit_amount"))
+    if len(amount) != 1 or len(receiver) != 1 or len(stamp) != 1 or len(pay) != 1 or not all(facts):
+        return None
+    if sum(1 for e in _entries(ctx) if e.get("fingerprint") == pay[0].get("fingerprint")) >= 3:
+        return None  # gửi nhiều lần vẫn không xong: để model xem lại tình hình
+    filled = ctx.get("form_values") or {}
+    for ref, value, field, kind in (
+        (stamp[0], facts[0], "artifact_stamp", "select_ref"), (receiver[0], facts[1], "receiver", "fill_ref"),
+        (amount[0], facts[2], "amount", "fill_ref"),
+    ):
+        if str(filled.get(field) or "") != value:
+            return _fill(ref, value, field, kind)
+    for ref in selects:  # ô chọn bắt buộc mới hiện thêm sau khi trang báo thiếu (vd. nguồn ví)
+        options = [o for o in (ref.get("options") or []) if o and not str(o).startswith(("—", "-"))]
+        if ref is not stamp[0] and options and not filled.get("wallet_source"):
+            if len(options) != 1:
+                return None
+            return _fill(ref, options[0], "wallet_source", "select_ref")
+    box = next((r for r in form if r.get("role") == "checkbox" and not r.get("checked")), None)
+    if box:
+        return {**_fill(box, "", "return_pledge", "check_ref"), "reason": "tích ô cam kết bắt buộc"}
+    return {**_click(pay[0], "các ô đã khớp dữ kiện xác thực, thanh toán cọc"), "field": "pay"}
+
+
+def _cashier_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any] | None:
+    """Quầy thu ngân: đóng thông báo, đọc ví, điền biểu mẫu, đi tiếp theo kết quả đối soát Sổ, bàn giao OTP."""
+    refs = snapshot.get("refs") or []
+    otp = next((r for r in refs if r.get("autocomplete") == "one-time-code"), None)
+    if otp:
+        return {"type": "request_handoff", "ref": otp["ref"], "reason": "ô OTP là việc của chủ thẻ"}
+    form = next((str(r.get("region") or "") for r in refs if any(_STAMP_OPTION_RE.match(_fold_local(o)) for o in (r.get("options") or []))), None)
+    if not (form or route.get("context_id") == "thu_ngan" or _fact(ctx, "wallet_receiver")):
+        return None
+    dialog = [r for r in refs if r.get("in_dialog") and r.get("role") == "button"]
+    if dialog:
+        return _click(dialog[0], "đóng hộp thoại thông báo") if len(dialog) == 1 else None
+
+    decision = str(ctx.get("last_submit_decision") or "")
+    if form is None and decision in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"):
+        # Hộp sự cố có tên vùng chính là câu cảnh báo, gồm 2 nút: đi tiếp hoặc gửi lại.
+        alerts = {_fold_local(a) for a in (snapshot.get("alerts") or [])}
+        pair = [r for r in refs if r.get("role") == "button" and _fold_local(r.get("region")) in alerts]
+        retry = [r for r in pair if re.search(r"\bchua\b|(?<!bien )\blai\b", _fold_local(r.get("name")))]
+        ahead = [r for r in pair if r not in retry]
+        if len(retry) == 1 and len(ahead) == 1:
+            if decision == "PROCEED_TO_OTP":
+                return _click(ahead[0], "Sổ giao dịch đã có biên lai PAID của phiếu, sang bước xác thực")
+            return {**_click(retry[0], "Sổ giao dịch chưa có biên lai PAID của phiếu, gửi lại một lần"), "field": "pay"}
+        if pair:
+            return None
+    if decision in ("ABORT_ERROR", "REQUIRE_HANDOFF"):
+        return None
+    if not (_fact(ctx, "wallet_receiver") and _fact(ctx, "deposit_amount")):
+        return _unvisited_step(snapshot, ctx, "cần đọc tài khoản nhận và mức cọc trong ví")
+    if not _fact(ctx, "selected_stamp"):
+        return None
+    if form is not None:
+        return _checkout_form_step(snapshot, ctx, form)
+    known = _fold_local(_tracker(ctx).get("form_object"))
+    target = next((r for r in refs if known and r.get("role") == "button" and _fold_local(r.get("name")) == known), None)
+    if target:
+        return _click(_button(snapshot, "cat lai:") or target, "mở lại nơi đặt cọc")
+    return _unvisited_step(snapshot, ctx, "đã đủ dữ kiện, tìm nơi đặt cọc")
+
+
+def _wanted_text(ctx: StepContext) -> str:
+    """Nguyên văn lời dặn tìm sách: tờ giấy duy nhất trong phòng không phải ngăn thẻ, sách hay ổ khóa."""
+    for full in (_tracker(ctx).get("notes") or {}).values():
+        flat = _fold_local(full)
+        if re.search(r"ngan ke so|keo ngan the|mo chot|\blc-\d|tay nam", flat):
+            continue
+        body = re.split(r"Cất lại\s*", str(full), maxsplit=1)[-1]
+        text = "\n".join(x.strip() for x in body.splitlines() if x.strip() and not x.strip().startswith("—"))
+        if len(text) >= 30:
+            return text
+    return ""
+
+
+def _shelf_room_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any] | None:
+    """Phòng có kệ sách và ổ khóa 3 số, nhận theo cấu trúc: đọc hết manh mối, chọn sách bằng thị giác, rồi mở khóa."""
+    refs = snapshot.get("refs") or []
+    books = {
+        m.group(1): r for r in refs if r.get("role") == "button" and not r.get("in_dialog")
+        for m in [_BOOK_RE.search(_fold_local(r.get("name")))] if m
+    }
+    pull = _button(snapshot, "keo ngan the")
+    drawer, stamps = _lock_clues(ctx)
+    if _fact(ctx, "selected_stamp") or not (pull or drawer or len(books) == 6 or _button(snapshot, "mo chot")):
+        return None
+    if pull:
+        return _click(pull, "kéo ngăn thẻ ra để đọc số")
+    rejected = {str(x) for x in (_tracker(ctx).get("rejected") or [])}
+    if drawer and any(drawer + s.rsplit("-", 1)[-1] not in rejected for s in stamps):
+        return _guide_lock(snapshot, ctx, False)
+
+    unseen = _unvisited_step(snapshot, ctx, "đọc đủ manh mối của phòng trước khi chọn sách")
+    if unseen:
+        return unseen
+    close = _button(snapshot, "cat lai:")
+    if close:
+        return _click(close, "đã đọc xong, cất đi để nhìn kệ sách")
+    wanted = _wanted_text(ctx)
+    if len(books) != 6 or not drawer or not wanted:
+        return None
+    tried = [k for k, r in books.items() if _clicks(ctx, _fold_local(r.get("name")))]
+    found = _SLOT_RE.search(str(ctx.get("compressed_prompt") or ""))
+    if found and found.group(1) in books and found.group(1) not in tried:
+        return _click(books[found.group(1)], f"rút sách vị trí {found.group(1)} theo kết quả thị giác")
+    track = _tracker(ctx)
+    if not route.get("use_visual_decision") or len(tried) >= 3 or track.get("asked_after") == [ctx.get("screen_index"), len(tried)]:
+        return None
+    track["asked_after"] = [ctx.get("screen_index"), len(tried)]
+    if tried:
+        wanted += "\nĐã kiểm tra và SAI: " + ", ".join(f"SLOT_{k}" for k in tried) + ". Hãy chọn SLOT khác khớp mọi chi tiết."
+    return {"type": "visual_triage_shelf", "query": wanted, "reason": "tìm sách theo nguyên văn lời dặn"}
+
+
+def _structured_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any] | None:
+    """Lớp 0 ($0): việc chỉ cần đọc cấu trúc trang thì tự làm. Không chắc thì trả None để model suy luận."""
+    step = _login_step(snapshot, ctx) or _cashier_step(snapshot, route, ctx) or _shelf_room_step(snapshot, route, ctx)
+    if step or route.get("context_id") or snapshot.get("alerts"):
+        return step
+    if any(r.get("role") in _FORM_ROLES or r.get("in_dialog") for r in (snapshot.get("refs") or [])):
+        return None
+    return _unvisited_step(snapshot, ctx, "chưa nhận ra phòng")
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -367,7 +553,7 @@ def run_agent_step(
       kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
       Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
     """
-    direct = _public_shelf_step(snapshot, route, ctx)
+    direct = _structured_step(snapshot, route, ctx) or _public_shelf_step(snapshot, route, ctx)
     # Lớp 1 ($0): đủ bằng chứng thì tự thao tác. Lớp này muốn "chờ" nghĩa là chưa biết làm gì, khi đó để model xem xét.
     if direct is not None and direct.get("type") != "wait":
         return direct
@@ -399,6 +585,10 @@ def run_agent_step(
     else:
         return {"type": "wait", "reason": "model trả lời hỏng 2 lần, quan sát lại rồi thử tiếp"}
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    if isinstance(parsed, Mapping) and parsed.get("type") == "done" and ctx.get("last_submit_decision") != "ABORT_ERROR":
+        # Qua phòng thì khung chạy tự chuyển. Còn được hỏi tức là phòng CHƯA xong, nên "done" luôn là bỏ cuộc sớm.
+        unseen = None if ctx.get("last_submit_decision") else _unvisited_step(snapshot, ctx, "phòng chưa xong")
+        return unseen or {"type": "wait", "reason": "phòng chưa xong, quan sát lại rồi làm tiếp"}
     def observe_again(reason: str) -> dict[str, Any]:
         return {"type": "wait", "reason": reason}
     if not isinstance(parsed, Mapping):
