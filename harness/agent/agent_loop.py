@@ -58,6 +58,9 @@ def _public_shelf_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepCo
     lock = r"o khoa dong 3 banh so"
     close_name = _fold_local(close.get("name")) if close else ""
     seen_note = any(_fold_local(h.get("name")).startswith("to dan ") for h in history)
+    note = one(r"to dan .+", r"can phong")
+    if not seen_note and note:
+        return choose(close or note, "đọc Tờ dặn trước để biết cần lấy ấn bản nào")
     if seen_note and not active_drawer:
         if close_name == "cat lai: " + drawer:
             visible_digit = re.search(r"(?m)^\s*ngan ke so\s*:\s*[0-9]\s*$", _fold_local(snapshot.get("text"), keep_lines=True))
@@ -72,7 +75,7 @@ def _public_shelf_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepCo
 
     match = re.fullmatch(r"SLOT_([1-6])(?: \([^\r\n]*\))?", str(info.get("vision_shelf_result") or ""))
     if not match:
-        return None
+        return _find_book_step(snapshot, route, ctx) if seen_note and active_drawer else None
     slot = match[1]
     shelf_name = r"(?:chon|rut) (?:vat pham|an ban) vi tri " + slot
     selected = [h for h in history if re.fullmatch(shelf_name, _fold_local(h.get("name"))) and
@@ -80,7 +83,9 @@ def _public_shelf_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepCo
     hypotheses = mem.get("unverified_hypotheses")
     candidates = [r for r in hypotheses if isinstance(r, Mapping) and
                   str(r.get("key", "")).startswith("stamp_candidate:")] if isinstance(hypotheses, list) else []
-    if not selected and not candidates and not close:
+    if not selected and not candidates and close:
+        return choose(close, "cất cận cảnh đang mở để rút ấn bản thị giác đã tìm thấy")
+    if not selected and not candidates:
         target_button = one(shelf_name, r"gia trung bay(?: .+)?")
         if target_button and sum(
             1 for ref in snapshot.get("refs", [])
@@ -218,6 +223,31 @@ def _guide_shelf(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict
             return _click(book, f"rút ấn bản vị trí {found.group(1)} theo kết quả thị giác để đọc mã tem")
         return None
     return {"type": "visual_triage_shelf", "reason": "tìm ấn bản theo Tờ dặn"} if use_vision else None
+
+
+def _find_book_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any] | None:
+    """Đã đọc Tờ dặn và số ngăn thẻ, còn thiếu cuốn sách: bật đèn rồi gọi thị giác.
+
+    Cất cận cảnh và bật đèn là 2 bước khác nhau. Chạy live thấy model rẻ cất xong thì quên bật đèn,
+    mở lại hộp khóa và cứ thế lặp tới hết 60 bước. Trả None khi không chắc để model tự quyết.
+    """
+    if _lock_clues(ctx)[1]:
+        return None
+    shelf = any(
+        r.get("role") == "img" and _BOOK_RE.search(_fold_local(r.get("name"))) for r in (snapshot.get("refs") or [])
+    )
+    lamp = _button(snapshot, "den ban")
+    if not shelf and (lamp is None or _clicks(ctx, "den ban")):
+        return None
+    close = _button(snapshot, "cat lai:")
+    if close:
+        return _click(close, "cất cận cảnh đang mở để " + ("nhìn kệ sách" if shelf else "bật đèn"))
+    if not shelf:
+        return _click(lamp, "bật đèn để thấy kệ sách")
+    # Khung chạy tự mở lại Tờ dặn nếu chưa hiểu yêu cầu. Lặp quá 2 lần thì để model tự viết yêu cầu.
+    if route.get("use_visual_decision") and _clicks(ctx, "to dan") <= 2:
+        return {"type": "visual_triage_shelf", "reason": "kệ sách đã sáng, tìm ấn bản theo Tờ dặn"}
+    return None
 
 
 def _correct_action(
