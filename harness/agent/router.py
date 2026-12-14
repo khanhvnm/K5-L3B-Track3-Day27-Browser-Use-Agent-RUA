@@ -54,21 +54,35 @@ def _match_room_phrase(folded_phrase: str) -> str | None:
 
 
 def _heading_context(snapshot: Snapshot) -> str | None:
-    ax_tree = str(snapshot.get("ax_tree") or "")
-    for m in _AX_HEADING_RE.finditer(ax_tree):
-        hit = _match_room_phrase(_fold(m.group(1)))
-        if hit:
-            return hit
+    # Only a room title, not a topic or navigation label that mentions another room.
+    def title_context(raw: str) -> tuple[int, str] | None:
+        folded = _fold(raw).strip()
+        prefix = _HEADING_PREFIX_RE.match(folded)
+        title = folded[prefix.end():] if prefix else folded
+        for pattern, room in (
+            (r"tien sanh\b", "tien_sanh"),
+            (r"(?:phong\s+)?muc luc\b", "muc_luc"),
+            (r"(?:buong\s+)?khi ap\b", "khi_ap"),
+            (r"(?:quay\s+)?thu ngan\b", "thu_ngan"),
+        ):
+            if re.match(pattern, title):
+                return (1 if prefix else 0, room)
+        return None
 
-    raw_text = str(snapshot.get("text") or "")
-    for raw_line in raw_text.splitlines()[:5]:
-        line_f = _fold(raw_line).strip()
-        if not line_f or _NAV_TEXT_LINE_RE.search(line_f):
-            continue
-        hit = _match_room_phrase(line_f)
-        if hit:
-            return hit
-    return None
+    ax_titles = [m.group(1) for m in _AX_HEADING_RE.finditer(str(snapshot.get("ax_tree") or ""))]
+    text_titles = str(snapshot.get("text") or "").splitlines()[:5]
+    found = []
+    for is_ax, titles in ((True, ax_titles), (False, text_titles)):
+        for raw in titles:
+            result = title_context(raw)
+            if result is not None:
+                numbered, room = result
+                found.append((2 * numbered + int(is_ax), room))
+    if not found:
+        return None
+    best = max(rank for rank, _ in found)
+    rooms = {room for rank, room in found if rank == best}
+    return next(iter(rooms)) if len(rooms) == 1 else None
 
 
 def _has_open_ledger(refs: list[RefItem], body_text_f: str) -> bool:
@@ -83,7 +97,7 @@ def _collect_filtered_text(snapshot: Snapshot, control_refs: list[RefItem]) -> s
     parts: list[str] = []
     for raw_line in str(snapshot.get("text") or "").splitlines():
         line_f = _fold(raw_line)
-        if _NAV_TEXT_LINE_RE.search(line_f):
+        if _NAV_TEXT_LINE_RE.search(line_f) or _NAV_REF_RE.match(line_f.strip()):
             continue
         parts.append(line_f)
     for a in snapshot.get("alerts") or []:

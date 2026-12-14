@@ -27,7 +27,11 @@ _NOT_ACCOUNT_RE = re.compile(r"^(?:lc|ph|vi|tv)-")  # mã tem, mã phiếu, mã 
 _COPY_BUTTON_RE = re.compile(r"(?<=\w)copy\b")  # trang thật hiện "TK-...-01Copy": chữ nút Copy dính vào giá trị
 _DRAWER_RE = re.compile(r"ngan ke so\s*[:\-]?\s*(\d)\b")
 _LOCKED_RE = re.compile(r"\bdang khoa\b|\bchua (?:duoc )?(?:mo|bat)\b|\bvan (?:con )?khoa\b|\bkhong mo duoc\b")
-_UNLOCKED_RE = re.compile(r"\bda (?:duoc |bat )?mo\b|\bmo khoa thanh cong\b|\bkhoa(?: dong)? da (?:nha|bat)\b")
+_UNLOCKED_RE = re.compile(
+    r"\b(?:(?:hop|o|chot) khoa(?: dong)?|khoa dong)\s*[:–—-]?\s*"
+    r"(?:da (?:duoc |bat )?mo|da (?:nha|bat)|mo khoa thanh cong)\b"
+    r"|^\s*(?:da mo khoa(?: thanh cong)?|mo khoa thanh cong)[.!]?\s*$"
+)
 # Mỗi bánh số hiện dải 0..9 rồi tới giá trị đang chọn
 _WHEEL_RE = re.compile(r"0\s+1\s+2\s+3\s+4\s+5\s+6\s+7\s+8\s+9\s+(\d)\b")
 _CHECKOUT_NAME_RE = re.compile(r"tai khoan nhan|so tien|ma tem|nguon vi|cam ket")
@@ -174,16 +178,21 @@ def _remember_stamp(memory: dict[str, Any], snapshot: Snapshot, folded: str, lin
     rooms_done = len((memory.get("progress_log") or {}).get("rooms_completed") or [])
 
     stamp = channel = ""
-    if candidates and rooms_done > int(track.get("rooms_done", rooms_done)):
-        # Mở nhiều cuốn thì chọn cuốn có số khớp tổ hợp đã vặn; không rõ thì lấy cuốn xem gần nhất.
-        code = str(track.get("lock_code") or "")
-        matched = [c for c in candidates if code and c.split("-")[-1] == code[1:]]
-        stamp, channel = (matched or candidates)[-1], "room_completed"
+    wheels = _WHEEL_RE.findall(folded)
+    if len(wheels) == 3:
+        track["lock_code"] = "".join(wheels)
+    elif wheels:
+        track.pop("lock_code", None)
+    code = str(track.get("lock_code") or "")
+    matched = [c for c in candidates if code and c.split("-")[-1] == code[1:]]
+    if candidates and rooms_done == int(track.get("rooms_done", rooms_done)) + 1:
+        if len(matched) == 1:
+            stamp, channel = matched[0], "room_completed"
     elif _page_says_unlocked(lines):
-        if len(on_page) == 1:
+        if len(on_page) == 1 and (not code or on_page[0].split("-")[-1] == code[1:]):
             stamp, channel = on_page[0], "unlock_confirmed"
-        elif not on_page and candidates:
-            stamp, channel = candidates[-1], "unlock_confirmed"
+        elif not on_page and len(matched) == 1:
+            stamp, channel = matched[0], "unlock_confirmed"
 
     if stamp:
         # KHÔNG dùng channel "dom_text": số bước đếm lại từ 1 ở mỗi phòng, nên sang phòng sau khâu soát
@@ -270,8 +279,11 @@ def _track_checkout_form(
         if e.get("ok") and (e.get("action_type") in _FILL_TYPES or str(e.get("fingerprint") or "").startswith(("checkbox|", "radio|")))
     }
     all_filled = all(c.get("fingerprint") in filled or c.get("checked") for c in controls)
-    page_clean = bool(entry) and not problem and not changed
-    if (all_filled or page_clean) and not _is_active(memory, KEY_FORM):
+    status_refilled = bool(entry) and not problem and not changed and any(
+        _fold(unicodedata.normalize("NFC", str(status))).strip().rstrip(".") == "da dien lai day du bieu mau moi"
+        for status in (snapshot.get("statuses") or [])
+    )
+    if (all_filled or status_refilled) and not _is_active(memory, KEY_FORM):
         track["form_problem"] = problem
         _put_verified(memory, KEY_FORM, "ready", durability="ephemeral", channel="action_result", step=step)
 

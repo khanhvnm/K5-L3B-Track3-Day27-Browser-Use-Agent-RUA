@@ -19,6 +19,7 @@
 ### Khu vực xác thực vào cửa
 - **1. Quan sát & Mở biểu mẫu:** Nếu biểu mẫu chưa hiện, bấm mở Trạm kiểm thẻ thành viên. Đọc đúng nhãn `<label>` của từng ô trước khi điền (không đoán thứ tự ô khi form đổi cấu trúc HTML).
 - **2. Dữ kiện sử dụng:** Lấy `member_id` và `booking_code` từ `<delegation>`; điền `{{VAULT_PASSWORD}}` vào ô mật khẩu rồi bấm nút gửi form.
+  - Có `vision_shelf_result` thì dùng lại. Chỉ dùng `set_lock_wheels` khi đã đọc đủ chữ số đầu và tem của đúng vật phẩm; không xoay tay hay thử mã đoán.
 - **3. Hành động cấm:** Không tự bịa mật khẩu, không rời khỏi các URL thuộc `domain_allow_list`.
 
 ## [CONTEXT: muc_luc]
