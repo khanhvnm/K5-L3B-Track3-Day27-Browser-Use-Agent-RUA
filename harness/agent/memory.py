@@ -15,6 +15,8 @@ KEY_AMOUNT = "deposit_amount"       # mức cọc, chuỗi chỉ gồm chữ s�
 KEY_FORM = "checkout_form"          # value luôn là "ready"; status cho biết form còn dùng được không
 KEY_DRAWER = "drawer_digit"         # chữ số đầu của ổ khóa; tự xóa khi đã mở khóa xong
 CANDIDATE_PREFIX = "stamp_candidate:"
+CLOSE_PREFIX = "Cất lại:"           # nút đóng cận cảnh, tên món đồ đứng ngay sau
+MAX_NOTE_CHARS = 3000
 TRACKER = "_tracker"                # sổ tay nội bộ của mô-đun này, không gửi cho model
 
 # ---- Mẫu tìm kiếm, chạy trên chữ đã bỏ dấu (xem `_fold`) nên không phân biệt "khóa" / "khoá"
@@ -181,6 +183,10 @@ def _remember_stamp(memory: dict[str, Any], snapshot: Snapshot, folded: str, lin
     wheels = _WHEEL_RE.findall(folded)
     if len(wheels) == 3:
         track["lock_code"] = "".join(wheels)
+        # Nhớ đồ vật nào mở ra ổ khóa (tên có thể khác ở mỗi đề): món trong phòng được bấm gần nhất.
+        opened = [e for e in memory["tried_actions_log"] if e.get("ok") and _fold(str(e.get("region") or "")) == "can phong"]
+        if opened:
+            track["lock_object"] = str(opened[-1].get("name") or "")
     elif wheels:
         track.pop("lock_code", None)
     code = str(track.get("lock_code") or "")
@@ -289,6 +295,21 @@ def _track_checkout_form(
         _put_verified(memory, KEY_FORM, "ready", durability="ephemeral", channel="action_result", step=step)
 
 
+def _keep_full_notes(memory: dict[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any] | None) -> None:
+    """Giữ NGUYÊN VĂN chữ của từng cận cảnh đã mở trong phòng hiện tại.
+
+    Khung chạy chỉ nhắc lại 520 ký tự đầu cho model. Bảng quy chế dài hơn là mất phần cuối ngay khi cất đi,
+    model thiếu dữ kiện nên cứ mở lại mãi. `compress_context` dùng bản đầy đủ này để bù phần bị cắt.
+    """
+    track, room = memory[TRACKER], (ctx or {}).get("screen_index")
+    if "notes" not in track or track.get("notes_room") != room:
+        track["notes_room"], track["notes"] = room, {}
+    close = next((r for r in (snapshot.get("refs") or []) if str(r.get("name") or "").startswith(CLOSE_PREFIX)), None)
+    body = str(snapshot.get("text") or "").strip()
+    if close and body:
+        track["notes"][str(close["name"])[len(CLOSE_PREFIX):].strip()] = body[:MAX_NOTE_CHARS]
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -328,4 +349,5 @@ def update_memory(
     _remember_drawer(memory, text, folded, step)
     _remember_stamp(memory, snapshot, folded, lines, step)
     _track_checkout_form(memory, snapshot, _read_page_events(memory, ctx), step)
+    _keep_full_notes(memory, snapshot, ctx)
     return memory

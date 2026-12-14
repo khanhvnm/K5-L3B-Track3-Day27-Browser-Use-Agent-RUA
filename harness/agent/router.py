@@ -187,7 +187,17 @@ def _detect_context(snapshot: Snapshot, refs: list[RefItem], control_refs: list[
     return _match_room_phrase(filtered_text)
 
 
-def _runtime_shelf_slot(ref: RefItem) -> int | None:
+def _slots_with_button(refs: list[RefItem]) -> set[tuple[str, str]]:
+    """Các cặp (vùng, số vị trí) có nút chọn. Ảnh trang trí không có nút đi kèm, nên đây là bằng chứng kệ thật."""
+    found = set()
+    for r in refs:
+        m = re.search(r"\bvi tri ([1-6])$", _fold(str(r.get("name") or "")).strip())
+        if m and r.get("role") == "button" and not r.get("in_dialog"):
+            found.add((str(r.get("region") or ""), m.group(1)))
+    return found
+
+
+def _runtime_shelf_slot(ref: RefItem, with_button: set[tuple[str, str]]) -> int | None:
     """Kiểm một ref từ tập thô của `runner.py` có hợp lệ để dùng cho `visual_triage_shelf` không."""
     if ref.get("in_dialog"):
         return None
@@ -206,6 +216,9 @@ def _runtime_shelf_slot(ref: RefItem) -> int | None:
     name_f = _fold(raw_name)
     if any(marker in name_f for marker in _DECOR_IMG_MARKERS):
         return None
+    # Đề khác có thể đổi tên kệ và tên vật phẩm: nút chọn cùng vùng, cùng số vị trí là đủ bằng chứng.
+    if (str(ref.get("region") or ""), parts[1]) in with_button:
+        return int(parts[1])
     has_item_evidence = any(k in name_f for k in ("an ban", "vat pham"))
 
     region_f = _fold(str(ref.get("region") or "")).strip()
@@ -235,8 +248,9 @@ def _is_strict_runtime_shelf(refs: list[RefItem]) -> bool:
     if len(runner_candidates) != 6:
         return False
     slots: list[int] = []
+    with_button = _slots_with_button(refs)
     for r in runner_candidates:
-        slot = _runtime_shelf_slot(r)
+        slot = _runtime_shelf_slot(r, with_button)
         if slot is None:
             return False
         slots.append(slot)
@@ -346,6 +360,13 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         max_tokens = _MAX_TOKENS_REASONING
         subgoal = "đối chiếu quy chế bảo quản và chọn đúng tổ hợp tủ khí áp"
         reason = "nhiều combobox quy chế ở Buồng Khí Áp -> gemini-3.5-flash-lite"
+    elif context_id is None and not use_vision:
+        # Đề khác đổi tên phòng và đồ vật: không có hướng dẫn riêng cho phòng thì cần model biết suy luận.
+        model = "gemini-3.1-flash-lite"
+        reasoning = "low"
+        max_tokens = _MAX_TOKENS_REASONING
+        subgoal = "xem hết đồ vật trong phòng, đọc manh mối rồi thao tác theo chữ trên trang"
+        reason = "chưa nhận ra loại phòng -> gemini-3.1-flash-lite để suy luận"
     elif (context_id == "thu_ngan" and cashier_form_open) or context_id == "khi_ap":
         model = "gemini-3.1-flash-lite"
         reasoning = "low"

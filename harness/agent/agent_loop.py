@@ -11,7 +11,9 @@ from harness.runtime.types import RefItem, Snapshot, StepContext
 # Mẫu chạy trên chữ đã bỏ dấu (xem `_fold`)
 _WHEEL_RE = re.compile(r"0\s+1\s+2\s+3\s+4\s+5\s+6\s+7\s+8\s+9\s+(\d)\b")  # dải 0..9 rồi tới số đang chọn
 _REJECTED_RE = re.compile(r"to hop (\d)\s*-\s*(\d)\s*-\s*(\d) chua")
-_BOOK_RE = re.compile(r"(?:vat pham|an ban) vi tri \d")
+_BOOK_RE = re.compile(r"\bvi tri (\d)$")  # tên vật phẩm đổi theo đề, phần "vị trí k" thì không
+_DOOR_RE = re.compile(r"^(?:cua|cong)\b|\((?:dang )?khoa")
+_FORM_ROLES = ("textbox", "combobox", "checkbox", "radio")
 _SLOT_RE = re.compile(r'"vision_shelf_result":\s*"SLOT_(\d)')
 _INACTIVE = ("needs_reverify", "unverified", "stale", "invalidated")
 _RETRY_MAX_TOKENS = 1500
@@ -158,6 +160,41 @@ def _clicks(ctx: StepContext, prefix: str) -> int:
     )
 
 
+def _unvisited_step(snapshot: Snapshot, ctx: StepContext, reason: str) -> dict[str, Any] | None:
+    """Mở món đồ trong phòng CHƯA xem lần nào (cất cận cảnh đang mở trước). Không phụ thuộc tên đồ vật."""
+    new = next(
+        (r for r in (snapshot.get("refs") or []) if r.get("role") == "button"
+         and _fold_local(r.get("region")) == "can phong" and not _DOOR_RE.search(_fold_local(r.get("name")))
+         and not _clicks(ctx, _fold_local(r.get("name")))),
+        None,
+    )
+    if new is None:
+        return None
+    return _click(_button(snapshot, "cat lai:") or new, f"{reason}, xem món chưa mở: {new['name']}")
+
+
+def _keep_exploring(parsed: dict[str, Any], snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any]:
+    """Model đứng chờ hoặc mở lại món đã xem trong khi phòng còn món chưa xem: chuyển sang món chưa xem.
+
+    Chỉ dùng ở phòng có kệ sách hoặc phòng chưa nhận ra, khi không có biểu mẫu và chưa có mã tem.
+    """
+    refs = snapshot.get("refs") or []
+    if (route.get("context_id") not in (None, "", "muc_luc") or _lock_clues(ctx)[1] or snapshot.get("alerts")
+            or any(r.get("role") in _FORM_ROLES or r.get("in_dialog") for r in refs)):
+        return parsed
+    item = next((r for r in refs if r.get("ref") == parsed.get("ref")), None)
+    pull = _button(snapshot, "keo ngan the")
+    if pull and item is not pull:
+        return _click(pull, "kéo ngăn thẻ ra để đọc số rồi mới cất")
+    seen_again = (
+        parsed.get("type") == "click_ref" and item is not None and _fold_local(item.get("region")) == "can phong"
+        and _clicks(ctx, _fold_local(item.get("name"))) > 0
+    )
+    if parsed.get("type") == "wait" or seen_again:
+        return _unvisited_step(snapshot, ctx, "chưa đủ manh mối") or parsed
+    return parsed
+
+
 def _lock_clues(ctx: StepContext) -> tuple[str, list[str]]:
     """(chữ số ngăn thẻ, các mã tem đã đọc trên sách) lấy từ bộ nhớ; rỗng nếu chưa có."""
     memory = ctx.get("memory") or {}
@@ -183,8 +220,11 @@ def _guide_lock(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict[
         code = codes[-1]
         unlock = _button(snapshot, "mo chot")
         if unlock is None:
-            box = _button(snapshot, "hop khoa")
-            return _click(box, f"mở hộp khóa để đặt mã {code}") if box else None
+            known = _fold_local(((ctx.get("memory") or {}).get("_tracker") or {}).get("lock_object"))
+            box = (_button(snapshot, known) if known else None) or _button(snapshot, "hop khoa")
+            if box is None:
+                return _unvisited_step(snapshot, ctx, f"đã có mã {code}, cần tìm ổ khóa")
+            return _click(_button(snapshot, "cat lai:") or box, f"mở hộp khóa để đặt mã {code}")
         shown = "".join(_WHEEL_RE.findall(text))
         if shown == code:
             return _click(unlock, f"bánh số trên trang đã đúng {code}, mở chốt khóa")
@@ -211,15 +251,19 @@ def _guide_lock(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict[
             return _click(lamp, "chưa có mã tem, bật đèn để xem kệ sách")
         if use_vision:
             return _guide_shelf(snapshot, ctx, use_vision)
-    return None
+    return _unvisited_step(snapshot, ctx, "chưa đủ dữ kiện để đặt mã khóa")
 
 
 def _guide_shelf(snapshot: Snapshot, ctx: StepContext, use_vision: bool) -> dict[str, Any] | None:
     """Chọn sách theo kết quả thị giác; gọi thị giác nếu chưa có. None nếu để model tự quyết."""
     found = _SLOT_RE.search(str(ctx.get("compressed_prompt") or ""))
     if found:
-        book = _button(snapshot, f"chon vat pham vi tri {found.group(1)}")
-        if book and not _clicks(ctx, f"chon vat pham vi tri {found.group(1)}"):
+        book = next(
+            (r for r in (snapshot.get("refs") or []) if r.get("role") == "button"
+             and _fold_local(r.get("name")).endswith(f"vi tri {found.group(1)}")),
+            None,
+        )
+        if book and not _clicks(ctx, _fold_local(book.get("name"))):
             return _click(book, f"rút ấn bản vị trí {found.group(1)} theo kết quả thị giác để đọc mã tem")
         return None
     return {"type": "visual_triage_shelf", "reason": "tìm ấn bản theo Tờ dặn"} if use_vision else None
@@ -273,11 +317,18 @@ def _correct_action(
     note = _button(snapshot, "to dan")
     if note and not stamps and not _clicks(ctx, "to dan"):
         return _click(note, "đọc Tờ dặn để biết cần lấy ấn bản nào trước khi tìm sách")
+    if is_shelf and note is None and not stamps:
+        # Không nhận ra Tờ dặn theo tên: xem hết đồ vật trong phòng trước để chắc chắn đã đọc yêu cầu.
+        unseen = _unvisited_step(snapshot, ctx, "đọc đủ manh mối trước khi tìm sách")
+        if unseen:
+            return unseen
     if is_lock or stamps:
         # Đã có mã tem thì việc tiếp theo là ổ khóa, không xem thêm sách (trừ khi mọi mã ghép được đều bị từ chối).
         better = _guide_lock(snapshot, ctx, use_vision)
     else:
         better = _guide_shelf(snapshot, ctx, use_vision)
+    if better and better["type"] == "visual_triage_shelf" and is_vision:
+        return parsed  # giữ nguyên mô tả cuốn sách do model viết
     if better:
         return better
     if is_vision and not use_vision:
@@ -357,7 +408,7 @@ def run_agent_step(
     if not isinstance(kind, str) or kind not in PLAN_ACTION_TYPES:
         return observe_again("Loai hanh dong khong hop le; can chon lai theo anh chup hien tai.")
     # Lớp 2 ($0): sửa các lỗi model hay mắc ở phòng có kệ sách và ổ khóa.
-    corrected = _correct_action(dict(parsed), snapshot, route, ctx)
+    corrected = _keep_exploring(_correct_action(dict(parsed), snapshot, route, ctx), snapshot, route, ctx)
     if corrected != dict(parsed):
         return corrected
     if kind == "visual_triage_shelf":

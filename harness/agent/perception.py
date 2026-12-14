@@ -28,8 +28,9 @@ def _collect_settled_raw(page: Any, snap_id: str) -> dict[str, Any]:
     """Chờ DOM ổn định (hết mutation, hết aria-busy, hết pending fetch) rồi thu thập DOM thô."""
     raw: dict[str, Any] = {}
     for attempt in range(MAX_SETTLE_ATTEMPTS):
-        wait_dom_settled(page, quiet_ms=SETTLE_QUIET_MS, timeout_ms=SETTLE_TIMEOUT_MS)
         try:
+            # Khi trang đang chuyển, hàm chờ cũng có thể báo TimeoutError chứ không riêng bước chụp.
+            wait_dom_settled(page, quiet_ms=SETTLE_QUIET_MS, timeout_ms=SETTLE_TIMEOUT_MS)
             raw = collect_raw(page, snap_id)
         except Exception:  # noqa: BLE001 — trang có thể vừa điều hướng ngay lúc chụp
             if attempt == MAX_SETTLE_ATTEMPTS - 1:
